@@ -40,6 +40,13 @@
   let conversationHistory = []; // For AI multi-turn conversation
   let selectedTextForAsk = ''; // Store the selected text context for AI
   let translationRequestId = 0; // Track latest translation request to prevent stale popups
+  // Bumped whenever whatever is on screen must be abandoned: a dismissal, a newer
+  // popup request, or a click on empty space. Popup builders capture it before
+  // their lookups and re-check afterwards -- those lookups go through the service
+  // worker, which may be asleep and take a moment to wake and answer, so without
+  // the check a popup lands after the user already dismissed it, and two popups
+  // can end up on the page at once with only one reachable by mouseup.
+  let popupSeq = 0;
 
   // --- Init ---
   async function init() {
@@ -135,7 +142,12 @@
       return;
     }
 
-    if (!selectedText || selectedText.length === 0) return;
+    if (!selectedText || selectedText.length === 0) {
+      // Nothing is on screen, but a popup may still be waiting on a lookup.
+      // A click on empty space has to cancel it, or it lands after the click.
+      popupSeq++;
+      return;
+    }
     if (selectedText.length > MAX_ANALYZE_CHARS) return;
     if (isMostlyJapanese(selectedText)) {
       requestTranslation(selectedText, selection, 'ja');
@@ -262,12 +274,17 @@
   }
 
   async function showPopup(originalText, translation, rect, loading) {
+    // Take a ticket before the lookup; a dismissal or a newer popup during it
+    // means this one must never be drawn.
+    const seq = ++popupSeq;
+
     // Check if word is already collected BEFORE removing old popup,
     // so there's no async gap between removePopup() and setting currentPopup.
     let isCollected = false;
     let existingNote = '';
     if (!loading) {
       const collectedEntry = await checkIfCollected(originalText);
+      if (seq !== popupSeq) return;
       if (collectedEntry) {
         isCollected = true;
         existingNote = collectedEntry.note || '';
@@ -685,12 +702,20 @@
   // Dismiss popup and cancel any pending translation request
   function dismissPopup() {
     translationRequestId++; // Invalidate pending async translation callbacks
+    popupSeq++; // and any popup still waiting on a lookup
     removePopup();
   }
 
   // --- Highlighted Word Popup (click to uncollect) ---
   async function showHighlightPopup(wordKey, rect) {
+    // Same ticket as showPopup: if the user clicked again (or dismissed) while
+    // the word list was on its way, this popup must not be drawn any more --
+    // otherwise a second click on a highlighted word leaves two popups behind.
+    const seq = ++popupSeq;
+
     const words = await getCollectedWords();
+    if (seq !== popupSeq) return;
+
     const entry = words.find(w => w.word.toLowerCase() === wordKey.toLowerCase());
     if (!entry) return;
 

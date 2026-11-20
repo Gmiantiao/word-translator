@@ -24,7 +24,7 @@ function makeEl(tag) {
       getPropertyValue(name) { return this._props[name] || ''; },
       removeProperty(name) { delete this._props[name]; }
     },
-    dataset: {}, children: [],
+    dataset: {}, children: [], parentNode: null,
     classList: {
       _s: new Set(),
       add(c) { this._s.add(c); }, remove(c) { this._s.delete(c); },
@@ -34,8 +34,17 @@ function makeEl(tag) {
     addEventListener(type, fn) { (this._l || (this._l = {}))[type] = fn; },
     querySelector(sel) { return (this._q || (this._q = {}))[sel] || makeEl('div'); },
     querySelectorAll() { return []; },
-    appendChild(c) { this.children.push(c); return c; },
-    remove() { this.removed = true; },
+    // Parent links are kept so a test can tell what is actually still on the
+    // page -- counting created elements said nothing about dismissal.
+    appendChild(c) { c.parentNode = el; this.children.push(c); return c; },
+    remove() {
+      const parent = el.parentNode;
+      if (!parent) return;
+      const i = parent.children.indexOf(el);
+      if (i >= 0) parent.children.splice(i, 1);
+      el.parentNode = null;
+      el.removed = true;
+    },
     focus() {}, select() {}, setAttribute() {}, getAttribute() { return null; },
     closest() { return null; },
     getBoundingClientRect() { return { top: 100, left: 100, bottom: 120, right: 300, width: 200, height: 20 }; }
@@ -69,7 +78,8 @@ const document = {
   createElement(tag) { const el = makeEl(tag); created.push(el); return el; },
   getElementById() { return null; },
   querySelector() { return null; },
-  querySelectorAll() { return []; }
+  querySelectorAll() { return []; },
+  createTreeWalker() { return { nextNode: () => false, currentNode: null }; }
 };
 
 let currentSelection = null;
@@ -96,14 +106,24 @@ const responses = {
     }
   },
   checkWord: { success: true, data: null },
-  translate: { success: true, data: { translatedText: 'translated' } }
+  translate: { success: true, data: { translatedText: 'translated' } },
+  getWords: {
+    success: true,
+    data: [
+      { word: 'alpha', translation: '阿尔法', note: '' },
+      { word: 'beta', translation: '贝塔', note: '' }
+    ]
+  }
 };
+// Per-message delay, in ms. The race regressions below set these to widen the
+// window between a popup being requested and its lookup coming back.
+const delays = {};
 const chrome = {
   runtime: {
     onMessage: { addListener() {} },
     sendMessage(msg, cb) {
       sent.push(msg);
-      if (cb) setTimeout(() => cb(responses[msg.type] || { success: false, error: 'n/a' }), 0);
+      if (cb) setTimeout(() => cb(responses[msg.type] || { success: false, error: 'n/a' }), delays[msg.type] || 0);
     }
   },
   storage: { onChanged: { addListener() {} }, local: { get: async () => ({}) } }
@@ -114,6 +134,7 @@ const sandbox = {
   setTimeout, clearTimeout, setInterval, clearInterval,
   MutationObserver: class { observe() {} disconnect() {} },
   Node: { TEXT_NODE: 3, ELEMENT_NODE: 1 },
+  NodeFilter: { SHOW_TEXT: 4, FILTER_REJECT: 2, FILTER_ACCEPT: 1 },
   Promise, JSON, Object, Array, Error, Math, Date, String, Number, Boolean, RegExp, Map, Set
 };
 sandbox.self = sandbox;
@@ -210,6 +231,55 @@ function select(text) {
   console.log('\n== highlight color reaches page context ==');
   const color = document.documentElement.style.getPropertyValue('--wp-highlight-color');
   check('the saved color reaches documentElement', color === '#0d9488', color || '(unset)');
+
+  // The two regressions below depend on a slow lookup: the collection round trip
+  // goes through the service worker, which on a cold start waits on Notion, so
+  // the window is real rather than theoretical.
+  const sleep = ms => new Promise(r => setTimeout(r, ms));
+  const livePopups = () => document.body.children.filter(c => c.className === 'wp-popup');
+
+  function clickHighlight(word, text) {
+    currentSelection = {
+      toString: () => text || '',
+      getRangeAt: () => ({ getBoundingClientRect: () => ({ top: 100, left: 100, bottom: 120, right: 300 }) }),
+      removeAllRanges() {}
+    };
+    const hl = makeEl('span');
+    hl.className = 'wp-highlight';
+    hl.dataset.wpWord = word;
+    onMouseUp({ target: { closest: sel => (sel === '.wp-highlight' ? hl : null), stopPropagation() {} } });
+  }
+
+  console.log('\n== dismissing while the collection lookup is in flight ==');
+  onMouseUp(select(''));
+  await tick();
+  delays.checkWord = 60;
+  onMouseUp(select('race check'));
+  await sleep(20); // translation reply in, checkWord still pending
+  onMouseUp(select('')); // click on empty space
+  check('blank click drops the loading popup', livePopups().length === 0, 'live=' + livePopups().length);
+  await sleep(120);
+  check('the late lookup does not bring it back', livePopups().length === 0, 'live=' + livePopups().length);
+  delays.checkWord = 0;
+
+  console.log('\n== two highlighted words clicked in quick succession ==');
+  delays.getWords = 60;
+  clickHighlight('alpha');
+  await sleep(10);
+  clickHighlight('beta'); // user retries, thinking the first click missed
+  await sleep(150);
+  check('only one popup is drawn', livePopups().length === 1, 'live=' + livePopups().length);
+  onMouseUp(select(''));
+  await tick();
+  check('blank click clears it', livePopups().length === 0, 'live=' + livePopups().length);
+  delays.getWords = 0;
+
+  console.log('\n== blank click cancels a popup that was never drawn ==');
+  clickHighlight('alpha');
+  await sleep(10);
+  onMouseUp(select(''));
+  await sleep(150);
+  check('cancelled popup never lands', livePopups().length === 0, 'live=' + livePopups().length);
 
   console.log(`\n${pass} passed, ${fail} failed`);
   process.exit(fail ? 1 : 0);
