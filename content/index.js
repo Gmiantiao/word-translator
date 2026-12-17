@@ -125,6 +125,21 @@
     // Ignore clicks inside our popup
     if (e.target.closest('.wp-popup')) return;
 
+    const selection = window.getSelection();
+    const selectedText = selection.toString().trim();
+
+    // A non-empty selection means the user just dragged across text, so it wins
+    // over both the open popup and a mouseup landing on a highlighted span (that
+    // branch below is for a plain click). Without this, selecting a sentence that
+    // contains an already-collected word either just closed the old popup or
+    // opened the highlight popup instead of translating the sentence.
+    if (selectedText.length > 0) {
+      if (currentPopup) dismissPopup();
+      if (selectedText.length > MAX_ANALYZE_CHARS) return;
+      handleSelection(selectedText, selection);
+      return;
+    }
+
     // Click on a highlighted word: show popup to uncollect
     const highlightEl = e.target.closest('.wp-highlight');
     if (highlightEl && highlightEl.dataset.wpWord) {
@@ -133,22 +148,16 @@
       return;
     }
 
-    const selection = window.getSelection();
-    const selectedText = selection.toString().trim();
-
-    // Remove existing popup if clicking outside (also cancels pending translation)
+    // Nothing selected: dismiss any popup, or cancel a pending lookup so a
+    // click on empty space can't be followed by a popup landing afterwards.
     if (currentPopup) {
       dismissPopup();
-      return;
-    }
-
-    if (!selectedText || selectedText.length === 0) {
-      // Nothing is on screen, but a popup may still be waiting on a lookup.
-      // A click on empty space has to cancel it, or it lands after the click.
+    } else {
       popupSeq++;
-      return;
     }
-    if (selectedText.length > MAX_ANALYZE_CHARS) return;
+  }
+
+  function handleSelection(selectedText, selection) {
     if (isMostlyJapanese(selectedText)) {
       requestTranslation(selectedText, selection, 'ja');
       return;
@@ -434,6 +443,9 @@
           collectBtn.classList.remove('wp-collected');
           collectBtn.querySelector('svg').setAttribute('fill', 'none');
           removeHighlightForWord(originalText);
+          // A longer highlight that covered shorter collected words is now gone;
+          // redraw them so they reappear on the page.
+          if (settings.enabled) highlightCollectedWords();
         } else {
           await collectWord(originalText, translation, existingNote);
           collectBtn.classList.add('wp-collected');
@@ -829,6 +841,7 @@
         e.stopPropagation();
         await removeWord(entry.word);
         removeHighlightForWord(entry.word);
+        if (settings.enabled) highlightCollectedWords();
         removePopup();
       });
     }
@@ -932,66 +945,143 @@
     }, 300);
   }
 
+  // Tags that break a text run: a match never spans across these.
+  const BLOCK_TAGS = new Set([
+    'ADDRESS', 'ARTICLE', 'ASIDE', 'BLOCKQUOTE', 'BR', 'DD', 'DIV', 'DL', 'DT',
+    'FIELDSET', 'FIGCAPTION', 'FIGURE', 'FOOTER', 'FORM', 'H1', 'H2', 'H3', 'H4',
+    'H5', 'H6', 'HEADER', 'HR', 'LI', 'MAIN', 'NAV', 'OL', 'P', 'PRE', 'SECTION',
+    'TABLE', 'TBODY', 'TD', 'TFOOT', 'TH', 'THEAD', 'TR', 'UL'
+  ]);
+
+  // Collect inline text uninterrupted by block boundaries, including text inside
+  // existing highlight spans. A collected sentence has to see through a shorter
+  // highlight already sitting inside it, otherwise the phrase's span splits the
+  // sentence into fragments and the whole sentence matches nowhere.
+  function collectTextRuns() {
+    const runs = [];
+    let current = null;
+
+    function flush() {
+      if (current && current.parts.length > 0) runs.push(current);
+      current = null;
+    }
+
+    function visit(node) {
+      if (!node) return;
+      if (node.nodeType === Node.TEXT_NODE) {
+        const text = node.textContent || '';
+        if (!text) return;
+        if (!current) current = { parts: [], text: '' };
+        current.parts.push({ node, start: current.text.length });
+        current.text += text;
+        return;
+      }
+      if (node.nodeType !== Node.ELEMENT_NODE) return;
+      const tag = node.tagName;
+      if (tag === 'SCRIPT' || tag === 'STYLE') return;
+      if (node.classList && (node.classList.contains('wp-popup') || node.classList.contains('wp-tooltip'))) return;
+      const block = BLOCK_TAGS.has(tag);
+      if (block) flush();
+      const children = node.childNodes || [];
+      for (let i = 0; i < children.length; i++) visit(children[i]);
+      if (block) flush();
+    }
+
+    visit(document.body);
+    flush();
+    return runs;
+  }
+
+  // Map a character offset in the run's joined text back to a text node position.
+  // End offsets probe offset - 1 so a boundary between two nodes stays at the end
+  // of the earlier node rather than jumping to offset 0 of the next one.
+  function locateInRun(run, offset, isEnd) {
+    const probe = isEnd ? offset - 1 : offset;
+    for (const part of run.parts) {
+      const len = part.node.textContent.length;
+      if (probe >= part.start && probe < part.start + len) {
+        return { node: part.node, offset: isEnd ? offset - part.start : offset - part.start };
+      }
+    }
+    return null;
+  }
+
+  // True when the match already lives inside a single highlight span (e.g. a
+  // rescan seeing its own work, or a shorter word covered by a longer highlight).
+  function insideSameHighlight(startNode, endNode) {
+    const startParent = startNode.parentElement;
+    const endParent = endNode.parentElement;
+    if (!startParent || !endParent) return false;
+    const startHl = startParent.closest && startParent.closest('.wp-highlight');
+    return !!startHl && startHl === (endParent.closest && endParent.closest('.wp-highlight'));
+  }
+
+  function wrapMatch(startPos, endPos, matchedText) {
+    // Spans the range cuts through may be left empty by extractContents (e.g. the
+    // match starts exactly at the first character of an older highlight). Remember
+    // them so empties can be dropped afterwards.
+    const startParent = startPos.node.parentElement;
+    const endParent = endPos.node.parentElement;
+    const oldSpans = [
+      startParent && startParent.closest && startParent.closest('.wp-highlight'),
+      endParent && endParent.closest && endParent.closest('.wp-highlight')
+    ].filter((el, i, arr) => el && arr.indexOf(el) === i);
+
+    const range = document.createRange();
+    range.setStart(startPos.node, startPos.offset);
+    range.setEnd(endPos.node, endPos.offset);
+    const frag = range.extractContents();
+
+    // The range may have cut through an older highlight span. Flatten those
+    // inside the match so the new one wraps the text once, with no nesting.
+    frag.querySelectorAll('.wp-tooltip').forEach(el => el.remove());
+    frag.querySelectorAll('.wp-highlight').forEach(el => {
+      const parent = el.parentNode;
+      while (el.firstChild) parent.insertBefore(el.firstChild, el);
+      parent.removeChild(el);
+    });
+
+    const span = document.createElement('span');
+    span.className = 'wp-highlight';
+    span.dataset.wpWord = matchedText.toLowerCase();
+    span.title = '已收藏词汇 - 点击查看翻译';
+    span.appendChild(frag);
+    range.insertNode(span);
+
+    for (const el of oldSpans) {
+      if (!el.isConnected) continue;
+      let ownText = '';
+      for (const node of el.childNodes) {
+        if (node.nodeType === Node.TEXT_NODE) ownText += node.textContent;
+      }
+      if (!ownText) el.remove();
+    }
+  }
+
   function highlightWordInPage(word) {
     if (!word || word.length === 0) return;
-
-    const walker = document.createTreeWalker(
-      document.body,
-      NodeFilter.SHOW_TEXT,
-      {
-        acceptNode: (node) => {
-          // Skip our own popup and already-highlighted spans
-          if (node.parentElement && node.parentElement.closest('.wp-popup')) return NodeFilter.FILTER_REJECT;
-          if (node.parentElement && node.parentElement.classList.contains('wp-highlight')) return NodeFilter.FILTER_REJECT;
-          if (node.parentElement && (node.parentElement.tagName === 'SCRIPT' || node.parentElement.tagName === 'STYLE')) return NodeFilter.FILTER_REJECT;
-          if (!node.textContent || !node.textContent.trim()) return NodeFilter.FILTER_REJECT;
-          return NodeFilter.FILTER_ACCEPT;
-        }
-      }
-    );
-
-    const textNodes = [];
-    while (walker.nextNode()) {
-      textNodes.push(walker.currentNode);
-    }
 
     const isSingleWord = /^\w+$/.test(word);
     const pattern = isSingleWord
       ? new RegExp(`\\b(${escapeRegExp(word)})\\b`, 'gi')
       : new RegExp(`(${escapeRegExp(word)})`, 'gi');
 
-    for (const node of textNodes) {
-      const text = node.textContent;
-      if (!pattern.test(text)) continue;
-
-      pattern.lastIndex = 0; // Reset regex
-      const frag = document.createDocumentFragment();
-      let lastIndex = 0;
+    for (const run of collectTextRuns()) {
+      const matches = [];
+      pattern.lastIndex = 0;
       let match;
-
-      while ((match = pattern.exec(text)) !== null) {
-        // Text before match
-        if (match.index > lastIndex) {
-          frag.appendChild(document.createTextNode(text.slice(lastIndex, match.index)));
-        }
-        // Highlighted match
-        const span = document.createElement('span');
-        span.className = 'wp-highlight';
-        span.textContent = match[1];
-        span.dataset.wpWord = match[1].toLowerCase();
-        span.title = '已收藏词汇 - 点击查看翻译';
-        frag.appendChild(span);
-
-        lastIndex = pattern.lastIndex;
+      while ((match = pattern.exec(run.text)) !== null) {
+        matches.push({ start: match.index, end: match.index + match[1].length, text: match[1] });
       }
-
-      // Remaining text
-      if (lastIndex < text.length) {
-        frag.appendChild(document.createTextNode(text.slice(lastIndex)));
-      }
-
-      if (frag.childNodes.length > 0) {
-        node.parentNode.replaceChild(frag, node);
+      // Right to left: wrapping a match only splits/removes nodes at or after
+      // it, so offsets of earlier matches in the same run stay valid.
+      for (let i = matches.length - 1; i >= 0; i--) {
+        const m = matches[i];
+        const startPos = locateInRun(run, m.start, false);
+        const endPos = locateInRun(run, m.end, true);
+        if (!startPos || !endPos) continue;
+        if (insideSameHighlight(startPos.node, endPos.node)) continue;
+        wrapMatch(startPos, endPos, m.text);
       }
     }
 

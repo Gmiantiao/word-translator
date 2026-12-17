@@ -281,6 +281,52 @@ function select(text) {
   await sleep(150);
   check('cancelled popup never lands', livePopups().length === 0, 'live=' + livePopups().length);
 
+  console.log('\n== new selection while a popup is already open ==');
+  // collect flow: a popup is left open after collecting a phrase, then the user
+  // drags across the whole sentence without clicking blank space first.
+  onMouseUp(select(''));
+  await tick();
+  created.length = 0;
+  sent.length = 0;
+  onMouseUp(select('dragon fruit'));
+  await tick();
+  check('phrase popup opens', livePopups().length === 1, 'live=' + livePopups().length);
+  sent.length = 0;
+  onMouseUp(select('I really like dragon fruit every morning'));
+  await tick();
+  const sentencePopups = livePopups();
+  check('new selection replaces the open popup instead of only closing it',
+    sentencePopups.length === 1 && sentencePopups[0].innerHTML.includes('I really like dragon fruit every morning'),
+    'live=' + sentencePopups.length);
+  const newTranslates = sent.filter(m => m.type === 'translate');
+  check('new selection is translated',
+    newTranslates.length === 1 && newTranslates[0].text === 'I really like dragon fruit every morning');
+  onMouseUp(select(''));
+  await tick();
+
+  console.log('\n== selection whose mouseup lands on a highlighted span ==');
+  delays.getWords = 60;
+  sent.length = 0;
+  currentSelection = {
+    toString: () => 'I really like dragon fruit every morning',
+    getRangeAt: () => ({ getBoundingClientRect: () => ({ top: 100, left: 100, bottom: 120, right: 300 }) }),
+    removeAllRanges() {}
+  };
+  const hl = makeEl('span');
+  hl.className = 'wp-highlight';
+  hl.dataset.wpWord = 'dragon fruit';
+  onMouseUp({ target: { closest: sel => (sel === '.wp-highlight' ? hl : null), stopPropagation() {} } });
+  await sleep(150);
+  delays.getWords = 0;
+  const landed = livePopups();
+  check('selection wins over the highlight click branch',
+    landed.length === 1 && landed[0].innerHTML.includes('I really like dragon fruit every morning'),
+    'live=' + landed.length);
+  check('highlight uncollect lookup was not used',
+    sent.filter(m => m.type === 'getWords').length === 0);
+  onMouseUp(select(''));
+  await tick();
+
   console.log(`\n${pass} passed, ${fail} failed`);
   process.exit(fail ? 1 : 0);
 })();
