@@ -327,6 +327,26 @@ function select(text) {
   onMouseUp(select(''));
   await tick();
 
+  console.log('\n== translation request after extension reload ==');
+  // Tabs that stayed open across an extension reload keep the old content
+  // script; chrome.runtime.sendMessage throws "Extension context invalidated".
+  // It must surface as an error instead of leaving 翻译中... spinning.
+  const originalSend = chrome.runtime.sendMessage;
+  chrome.runtime.sendMessage = (msg, cb) => {
+    if (msg.type === 'translate') throw new Error('Extension context invalidated.');
+    return originalSend(msg, cb);
+  };
+  sent.length = 0;
+  onMouseUp(select('stuck test'));
+  await tick();
+  chrome.runtime.sendMessage = originalSend;
+  const stuckPopup = livePopups()[0];
+  check('invalidated context turns into an error popup',
+    !!stuckPopup && !stuckPopup.innerHTML.includes('翻译中') && stuckPopup.innerHTML.includes('❌'),
+    stuckPopup ? stuckPopup.innerHTML.slice(0, 120) : 'no popup');
+  onMouseUp(select(''));
+  await tick();
+
   console.log(`\n${pass} passed, ${fail} failed`);
   process.exit(fail ? 1 : 0);
 })();

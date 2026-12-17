@@ -269,15 +269,47 @@
     // Show loading popup
     showPopup(text, null, rect, true);
 
-    chrome.runtime.sendMessage({ type: 'translate', text, targetLang: settings.targetLang, sourceLang: sourceLang }, (res) => {
-      // Discard stale response if popup was dismissed or a newer translation started
-      if (requestId !== translationRequestId) return;
+    const res = await sendMessageSafe({
+      type: 'translate', text, targetLang: settings.targetLang, sourceLang: sourceLang
+    });
+    // Discard stale response if popup was dismissed or a newer translation started
+    if (requestId !== translationRequestId) return;
 
-      if (res && res.success) {
-        showPopup(text, res.data.translatedText, rect, false);
-      } else {
-        const errMsg = (res && res.error) ? res.error : '翻译失败，请重试';
-        showPopup(text, '❌ ' + errMsg, rect, false);
+    if (res && res.success && res.data) {
+      showPopup(text, res.data.translatedText, rect, false);
+    } else {
+      const errMsg = (res && res.error) ? res.error : '翻译失败，请重试';
+      showPopup(text, '❌ ' + errMsg, rect, false);
+    }
+  }
+
+  // Promise wrapper around chrome.runtime.sendMessage that always settles. After
+  // the extension is reloaded, tabs still running the old content script get a
+  // synchronous "Extension context invalidated" throw (or a callback that never
+  // fires) -- either way the loading popup used to spin forever.
+  function sendMessageSafe(message, timeoutMs = 30000) {
+    return new Promise((resolve) => {
+      let settled = false;
+      const timer = setTimeout(() => {
+        finish({ success: false, error: '请求超时，请检查网络后重试' });
+      }, timeoutMs);
+      function finish(res) {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve(res);
+      }
+      try {
+        chrome.runtime.sendMessage(message, (res) => {
+          const lastError = chrome.runtime && chrome.runtime.lastError;
+          if (lastError) {
+            finish({ success: false, error: '扩展通信失败，请刷新页面后重试' });
+          } else {
+            finish(res || { success: false, error: '无响应，请刷新页面后重试' });
+          }
+        });
+      } catch (err) {
+        finish({ success: false, error: '扩展已更新，请刷新页面后重试' });
       }
     });
   }
@@ -905,11 +937,8 @@
   // --- Word Collection ---
 
   async function checkIfCollected(word) {
-    return new Promise((resolve) => {
-      chrome.runtime.sendMessage({ type: 'checkWord', word }, (res) => {
-        resolve(res && res.success ? res.data : null);
-      });
-    });
+    const res = await sendMessageSafe({ type: 'checkWord', word }, 8000);
+    return res && res.success ? res.data : null;
   }
 
   async function collectWord(word, translation, note) {
